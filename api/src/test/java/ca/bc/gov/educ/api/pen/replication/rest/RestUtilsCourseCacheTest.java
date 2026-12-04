@@ -4,6 +4,7 @@ import ca.bc.gov.educ.api.pen.replication.properties.ApplicationProperties;
 import org.junit.Test;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.reactive.function.client.ClientResponse;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Mono;
@@ -13,6 +14,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -91,7 +94,7 @@ public class RestUtilsCourseCacheTest {
     var requests = new AtomicInteger();
     var loadStarted = new CountDownLatch(1);
     var releaseLoad = new CountDownLatch(1);
-    var secondReaderStarted = new CountDownLatch(1);
+    var secondReaderThread = new AtomicReference<Thread>();
     var cache = restUtils(WebClient.builder().exchangeFunction(request -> Mono.fromCallable(() -> {
       requests.incrementAndGet();
       loadStarted.countDown();
@@ -104,11 +107,20 @@ public class RestUtilsCourseCacheTest {
     try {
       var first = executor.submit(() -> cache.getCoreg39CourseByID("863959"));
       assertThat(loadStarted.await(5, TimeUnit.SECONDS)).isTrue();
+      var cacheLock = (ReentrantReadWriteLock) ReflectionTestUtils.getField(cache, "coregLock");
+      assertThat(cacheLock).isNotNull();
       var second = executor.submit(() -> {
-        secondReaderStarted.countDown();
+        secondReaderThread.set(Thread.currentThread());
         return cache.getCoreg39CourseByID("863959");
       });
-      assertThat(secondReaderStarted.await(5, TimeUnit.SECONDS)).isTrue();
+      // Prove the second reader observed the empty cache and is waiting for the first load.
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+      while ((secondReaderThread.get() == null || !cacheLock.hasQueuedThread(secondReaderThread.get()))
+          && System.nanoTime() < deadline) {
+        LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+      }
+      assertThat(secondReaderThread.get()).isNotNull();
+      assertThat(cacheLock.hasQueuedThread(secondReaderThread.get())).isTrue();
       releaseLoad.countDown();
       assertThat(first.get(5, TimeUnit.SECONDS)).isPresent();
       assertThat(second.get(5, TimeUnit.SECONDS)).isPresent();
