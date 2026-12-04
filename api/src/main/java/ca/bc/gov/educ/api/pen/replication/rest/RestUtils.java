@@ -35,6 +35,7 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Function;
@@ -72,7 +73,7 @@ public class RestUtils {
   private final ReadWriteLock countryLock = new ReentrantReadWriteLock();
   private final Map<String, DistrictRegionCode> districtRegionCodesMap = new ConcurrentHashMap<>();
   private final ReadWriteLock districtRegionLock = new ReentrantReadWriteLock();
-  private final Map<String, GradCourseCode> coreg39Map = new ConcurrentHashMap<>();
+  private final AtomicReference<Map<String, GradCourseCode>> coreg39Map = new AtomicReference<>(Map.of());
   private final ReadWriteLock coregLock = new ReentrantReadWriteLock();
   private final Map<String, SchoolTombstone> schoolMap = new ConcurrentHashMap<>();
   private final ReadWriteLock schoolLock = new ReentrantReadWriteLock();
@@ -165,16 +166,21 @@ public class RestUtils {
     val writeLock = this.coregLock.writeLock();
     try {
       writeLock.lock();
-      this.coreg39Map.clear();
+      // Keep the published snapshot available until its replacement is complete.
+      final Map<String, GradCourseCode> replacement = new HashMap<>();
       for (val courseCode : this.getCoreg39Courses()) {
-        this.coreg39Map.put(courseCode.getCourseID(), courseCode);
+        replacement.put(courseCode.getCourseID(), courseCode);
       }
+      if (replacement.isEmpty()) {
+        throw new IllegalStateException("COREG returned no courses; retaining the previous cache");
+      }
+      this.coreg39Map.set(Map.copyOf(replacement));
+      log.info("Loaded  {} coreg39 courses to memory", replacement.size());
     } catch (Exception ex) {
-      log.error("Unable to load map cache coreg courses ", ex);
+      log.error("Unable to load map cache coreg courses; retaining {} cached courses", this.coreg39Map.get().size(), ex);
     } finally {
       writeLock.unlock();
     }
-    log.info("Loaded  {} coreg39 courses to memory", this.coreg39Map.values().size());
   }
 
   private List<GradCourseCode> getCoreg39Courses() {
@@ -189,11 +195,22 @@ public class RestUtils {
   }
 
   public Optional<GradCourseCode> getCoreg39CourseByID(final String courseID) {
-    if (this.coreg39Map.isEmpty()) {
-      log.info("Coreg 39 course map is empty reloading courses");
-      this.populateCoregMap();
+    var snapshot = this.coreg39Map.get();
+    if (snapshot.isEmpty()) {
+      final var writeLock = this.coregLock.writeLock();
+      writeLock.lock();
+      try {
+        // Another reader or the scheduled task may have populated it while we waited.
+        if (this.coreg39Map.get().isEmpty()) {
+          log.info("Coreg 39 course map is empty reloading courses");
+          this.populateCoregMap();
+        }
+        snapshot = this.coreg39Map.get();
+      } finally {
+        writeLock.unlock();
+      }
     }
-    return Optional.ofNullable(this.coreg39Map.get(courseID));
+    return Optional.ofNullable(snapshot.get(courseID));
   }
 
   /**
